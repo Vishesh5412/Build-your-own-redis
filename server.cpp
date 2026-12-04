@@ -15,13 +15,17 @@
 #include "hashtable.h"
 #include "util.h"
 #include "zset.h"
+#include "dll.h"
 
 #include <iostream>
+#include <time.h>
+
 
 using namespace std;
 const int PORT_NO = 6969;
 const size_t k_max_msg = 32 << 20; // likely larger than the kernel buffer
 const size_t max_nsts = 3;
+const int k_idle_timeout_ms = 5000;
 
 #define container_of(ptr, T, member) \
     ((T *)((char *)ptr - offsetof(T, member)))
@@ -46,12 +50,65 @@ struct Conn
 
     Buffer *outgoing_buffer = new Buffer();
 
+    DLL_node node;
+    time_t last_req_ms = 0;
+
     ~Conn() // prevent memory leaks
     {
         delete incoming_buffer;
         delete outgoing_buffer;
     }
 };
+
+static struct
+{
+    HMap db; // top-level hashtable
+    DLL_node head;
+    vector<Conn *> fd2conn; // map fd to Conn object
+} g_data;
+
+void destroy_conn(Conn *conn)
+{
+    DLL_detatch(&conn->node);
+    g_data.fd2conn[conn->fd] = NULL;
+    close(conn->fd);
+    delete conn;
+    fprintf(stderr, "client closed \n");
+}
+
+time_t get_monotonic_ms()
+{
+    timespec obj = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &obj);
+    return (obj.tv_sec * 1000 + obj.tv_nsec / 1000 / 1000);
+}
+
+time_t get_next_ms()
+{
+    if (DLL_is_empty(&(g_data.head)))
+        return -1;
+
+    time_t curr_t = get_monotonic_ms();
+    DLL_node *node = g_data.head.next;
+    Conn *conn = container_of(node, Conn, node);
+
+    return (conn->last_req_ms + k_idle_timeout_ms - curr_t);
+}
+
+void remove_idle()
+{
+    time_t curr_t = get_monotonic_ms();
+    while (!DLL_is_empty(&g_data.head))
+    {
+        DLL_node *node = g_data.head.next;
+        Conn *conn = container_of(node, Conn, node);
+
+        time_t last_req_ms = conn->last_req_ms;
+        if (curr_t - last_req_ms <= k_idle_timeout_ms)
+            break;
+        destroy_conn(conn);
+    }
+}
 
 // error code for TAG_ERR
 enum
@@ -124,6 +181,9 @@ static Conn *handle_accept(int fd)
     conn->fd = conn_fd;
     conn->want_read = true;
 
+    DLL_insert_en(&(g_data.head), &(conn->node));
+    conn->last_req_ms = get_monotonic_ms();
+
     return conn;
 }
 
@@ -151,11 +211,6 @@ static void parse_req(const Conn *conn, vector<string> &cmd)
         curr += len;
     }
 }
-
-static struct
-{
-    HMap db; // top-level hashtable
-} g_data;
 
 enum
 {
@@ -287,7 +342,8 @@ bool extract_dbl(Buffer *out, string s, double *ptr)
     size_t len = s.length();
 
     int i = 1;
-    while (i < len && s[i] != '.') {
+    while (i < len && s[i] != '.')
+    {
         if (s[i] < '0' || s[i] > '9')
         {
 
@@ -478,7 +534,7 @@ void handle_zrem(Buffer *out, const vector<string> &cmd)
     ZNode *node = zset_lookup(zset, (char *)cmd[2].data(), cmd[2].length());
     if (!node)
     {
-        return out_nil(out);
+        return out_int(out, 0);
     }
 
     double score = node->score;
@@ -783,7 +839,8 @@ int main()
         die("listen()");
     }
 
-    vector<Conn *> fd2conn;   // map fd to Conn object
+    DLL_init(&g_data.head);
+    // vector<Conn *> fd2conn;   // map fd to Conn object
     vector<pollfd> poll_args; // arg to poll()
 
     int cnt = 0;
@@ -792,7 +849,7 @@ int main()
         poll_args.clear();
 
         poll_args.push_back({fd, POLLIN, 0}); // new connection treated as "read"
-        for (Conn *conn : fd2conn)
+        for (Conn *conn : g_data.fd2conn)
         {
             if (!conn)
                 continue;
@@ -808,7 +865,7 @@ int main()
             poll_args.push_back(poll_arg);
         }
 
-        int rv = poll(poll_args.data(), nfds_t(poll_args.size()), -1); // data() converts into c-style address
+        int rv = poll(poll_args.data(), nfds_t(poll_args.size()), get_next_ms()); // data() converts into c-style address
         if (rv < 0 && errno == EINTR)
         { // background system interrupt while poll sleeps
             continue;
@@ -822,35 +879,46 @@ int main()
         {
             if (Conn *conn = handle_accept(fd))
             {
-                if (fd2conn.size() <= (size_t)conn->fd)
+                if (g_data.fd2conn.size() <= (size_t)conn->fd)
                 {
-                    fd2conn.resize(conn->fd + 1);
+                    g_data.fd2conn.resize(conn->fd + 1);
                 }
-                assert(!fd2conn[conn->fd]);
-                fd2conn[conn->fd] = conn;
+                assert(!g_data.fd2conn[conn->fd]);
+                g_data.fd2conn[conn->fd] = conn;
             }
         }
 
         for (int i = 1; i < poll_args.size(); i++)
         {
             pollfd pfd = poll_args[i];
-            if (pfd.revents & POLLIN)
+            Conn *conn = g_data.fd2conn[pfd.fd];
+
+            bool is_ready = ((pfd.revents && POLLIN) || (pfd.revents & POLLOUT));
+            if (is_ready)
             {
-                handle_read(fd2conn[pfd.fd]);
-            }
-            if (pfd.revents & POLLOUT)
-            {
-                handle_write(fd2conn[pfd.fd]);
+                conn->last_req_ms = get_monotonic_ms();
+
+                DLL_detatch(&conn->node);
+                DLL_insert_en(&g_data.head, &conn->node);
+
+                if (pfd.revents & POLLIN)
+                {
+                    handle_read(g_data.fd2conn[pfd.fd]);
+                }
+                if (pfd.revents & POLLOUT)
+                {
+                    handle_write(g_data.fd2conn[pfd.fd]);
+                }
             }
 
-            Conn *conn = fd2conn[pfd.fd];
             if ((pfd.revents & POLLERR) || conn->want_close) // POLLERR -> HARDWARE/ PROTOCOL error
             {
-                close(conn->fd);
-                fd2conn[conn->fd] = NULL;
-                delete (conn); // prevent memory leak
+                destroy_conn(conn);
             }
         }
+
+        // remove idle connections
+        remove_idle();
     }
     return 0;
 }
