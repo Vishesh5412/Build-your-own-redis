@@ -311,10 +311,11 @@ void remove_exp_entries()
         if (curr_time > exp_time)
         {
             HeapNode temp = g_data.heap_arr[1];
-            g_data.heap_arr[1] = g_data.heap_arr[sz - 1];
+            g_data.heap_arr[1] = g_data.heap_arr.back();
             g_data.heap_arr.pop_back();
+
             sz--;
-            heapify_down(g_data.heap_arr.data(), sz);
+            heapify_down(g_data.heap_arr.data(), sz, 1);
 
             Entry *entry = container_of(temp.idx, Entry, idx);
             string _k = entry->key;
@@ -466,13 +467,17 @@ void handle_pexpire(Buffer *out, const vector<string> &cmd)
         uint64_t prev_exp_time = g_data.heap_arr[entry->idx].val;
         if (curr_time > prev_exp_time)
             return out_int(out, 0);
+
         g_data.heap_arr[entry->idx].val = new_exp_time;
         return out_int(out, 1);
     }
-
-    entry->idx = g_data.heap_arr.size();
+    
+    size_t sz = g_data.heap_arr.size();
+    entry->idx = sz;
     g_data.heap_arr.push_back({new_exp_time, &entry->idx});
-    heapify_up(g_data.heap_arr.data(), g_data.heap_arr.size());
+    
+    sz++;
+    heapify_up(g_data.heap_arr.data(), sz, sz - 1);
     return out_int(out, 1);
 }
 
@@ -552,7 +557,14 @@ void handle_del(Buffer *out, string _k)
     HNode *to_del = hm_delete(&(g_data.db), &(key.node), &eq);
     if (to_del)
     {
-        to_del->next = NULL;
+        Entry *entry = container_of(to_del, Entry, node);
+        if (entry->idx != -1)
+        {
+            g_data.heap_arr[entry->idx] = g_data.heap_arr.back();
+            g_data.heap_arr.pop_back();
+            heapify_down(g_data.heap_arr.data(), g_data.heap_arr.size(), entry->idx);
+        }
+
         delete container_of(to_del, Entry, node);
         return out_int(out, 1);
     }
@@ -577,7 +589,7 @@ void handle_size(Buffer *out)
 
 // To add a new entry in sorted set.
 void handle_zadd(Buffer *out, const vector<string> &cmd)
-{ 
+{
 
     double score;
     if (!extract_dbl(out, cmd[2], &score))
@@ -639,7 +651,7 @@ static ZSet *get_zset(Buffer *out, string zset_name)
 }
 
 // Returns score of tuple in sorted set.
-void handle_zscore(Buffer *out, const vector<string> &cmd) 
+void handle_zscore(Buffer *out, const vector<string> &cmd)
 {
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
@@ -657,7 +669,7 @@ void handle_zscore(Buffer *out, const vector<string> &cmd)
 
 // To remove an entry in sorted set.
 void handle_zrem(Buffer *out, const vector<string> &cmd)
-{ 
+{
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
         return;
