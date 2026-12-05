@@ -1,5 +1,6 @@
 # .gitignore
 test_avl.cpp
+test_heap.cpp
 server
 client
 cleint

@@ -1,8 +1,8 @@
-#include <bits/stdc++.h>
+#include <assert.h>
 #include <string.h>
+#include  <stdlib.h>
 
 #include "zset.h"
-// #include "avl.h"
 #include "util.h"
 #include "hashtable.h"
 #include "avl.h"
@@ -96,7 +96,7 @@ ZNode *floor_or_equal(ZSet *zset, double score, char *name, size_t sz)
 }
 
 ZNode *ceil_or_equal(ZSet *zset, double score, char *name, size_t sz)
-{ // find node with greatest score <= input (score, name), name = NULL refers to just find on basis of input (score) only
+{ 
     if (zset == NULL)
         return NULL;
 

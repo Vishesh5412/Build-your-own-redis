@@ -1,6 +1,5 @@
 #include <vector>
 #include <string>
-#include <map>
 #include <variant>
 
 #include <string.h>
@@ -16,10 +15,10 @@
 #include "util.h"
 #include "zset.h"
 #include "dll.h"
+#include "minheap.h"
 
 #include <iostream>
 #include <time.h>
-
 
 using namespace std;
 const int PORT_NO = 6969;
@@ -52,6 +51,8 @@ struct Conn
 
     DLL_node node;
     time_t last_req_ms = 0;
+    time_t last_read_ms = 0;
+    time_t last_write_ms = 0;
 
     ~Conn() // prevent memory leaks
     {
@@ -64,17 +65,19 @@ static struct
 {
     HMap db; // top-level hashtable
     DLL_node head;
-    vector<Conn *> fd2conn; // map fd to Conn object
+    vector<Conn *> fd2conn;           // map fd to Conn object
+    vector<HeapNode> heap_arr = {{}}; // 1 dummy node
 } g_data;
 
-void destroy_conn(Conn *conn)
+struct Entry
 {
-    DLL_detatch(&conn->node);
-    g_data.fd2conn[conn->fd] = NULL;
-    close(conn->fd);
-    delete conn;
-    fprintf(stderr, "client closed \n");
-}
+    struct HNode node; // hashtable node
+    string key;
+
+    uint32_t type = 0;
+    std::variant<std::string, ZSet> val;
+    size_t idx = -1; // index in g_data::heap_arr, idx = -1 refers to no ttl set
+};
 
 time_t get_monotonic_ms()
 {
@@ -93,21 +96,6 @@ time_t get_next_ms()
     Conn *conn = container_of(node, Conn, node);
 
     return (conn->last_req_ms + k_idle_timeout_ms - curr_t);
-}
-
-void remove_idle()
-{
-    time_t curr_t = get_monotonic_ms();
-    while (!DLL_is_empty(&g_data.head))
-    {
-        DLL_node *node = g_data.head.next;
-        Conn *conn = container_of(node, Conn, node);
-
-        time_t last_req_ms = conn->last_req_ms;
-        if (curr_t - last_req_ms <= k_idle_timeout_ms)
-            break;
-        destroy_conn(conn);
-    }
 }
 
 // error code for TAG_ERR
@@ -219,15 +207,6 @@ enum
     T_ZSET = 2, // sorted set
 };
 
-struct Entry
-{
-    struct HNode node; // hashtable node
-    string key;
-
-    uint32_t type = 0;
-    std::variant<std::string, ZSet> val;
-};
-
 // a helper structure for the hashtable lookup ie. no need to create a temporary entry object
 struct LookupKey
 {
@@ -268,7 +247,7 @@ static void out_str(Buffer *out, const uint8_t *str, size_t sz)
     buf_append(out, str, sz);
 }
 
-static void out_int(Buffer *out, uint64_t val)
+static void out_int(Buffer *out, int64_t val)
 {
     uint8_t tag = static_cast<uint8_t>(TAG_INT);
     buf_append(out, &tag, 1);
@@ -297,8 +276,100 @@ void cb_keys(void *buffer, HNode *hnode)
     out_str(out, (uint8_t *)_k.data(), _k.length());
 }
 
-bool extract_int(Buffer *out, string s, uint32_t *ptr)
+void destroy_conn(Conn *conn)
 {
+    DLL_detatch(&conn->node);
+    g_data.fd2conn[conn->fd] = NULL;
+    close(conn->fd);
+    delete conn;
+    fprintf(stderr, "client closed \n");
+}
+
+void remove_idle()
+{
+    time_t curr_t = get_monotonic_ms();
+    while (!DLL_is_empty(&g_data.head))
+    {
+        DLL_node *node = g_data.head.next;
+        Conn *conn = container_of(node, Conn, node);
+
+        time_t last_req_ms = conn->last_req_ms;
+        if (curr_t - last_req_ms <= k_idle_timeout_ms)
+            break;
+        destroy_conn(conn);
+    }
+}
+
+void remove_exp_entries()
+{
+    size_t sz = g_data.heap_arr.size();
+
+    uint64_t curr_time = static_cast<uint64_t>(get_monotonic_ms());
+    while (sz > 1)
+    {
+        uint64_t exp_time = g_data.heap_arr[1].val;
+        if (curr_time > exp_time)
+        {
+            HeapNode temp = g_data.heap_arr[1];
+            g_data.heap_arr[1] = g_data.heap_arr[sz - 1];
+            g_data.heap_arr.pop_back();
+            sz--;
+            heapify_down(g_data.heap_arr.data(), sz);
+
+            Entry *entry = container_of(temp.idx, Entry, idx);
+            string _k = entry->key;
+
+            LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
+            hm_delete(&(g_data.db), &(key.node), &eq);
+            delete entry;
+
+            continue;
+        }
+        break;
+    }
+}
+
+bool extract_uint64(Buffer *out, string s, uint64_t *ptr)
+{
+    if (s[0] == '-')
+    {
+
+        out_err(out, static_cast<uint8_t>(ERR_WRONG_ARG), "Non negative int expected !! \n");
+        return false;
+    }
+
+    for (char c : s)
+    {
+        if (c < '0' || c > '9')
+        {
+
+            out_err(out, static_cast<uint8_t>(ERR_WRONG_ARG), "(int) expected !! \n");
+            return false;
+        }
+    }
+
+    try
+    {
+        *ptr = static_cast<uint64_t>(stoull(s));
+    }
+    catch (const std::out_of_range &e)
+    {
+        out_err(out, static_cast<uint8_t>(ERR_TOO_BIG), "out of range !! \n");
+        return false;
+    }
+
+    return true;
+}
+
+bool extract_uint32(Buffer *out, string s, uint32_t *ptr)
+{
+    if (s[0] == '-')
+    {
+
+        out_err(out, static_cast<uint8_t>(ERR_WRONG_ARG), "Non negative int expected !! \n");
+        return false;
+    }
+
     for (char c : s)
     {
         if (c < '0' || c > '9')
@@ -371,6 +442,61 @@ bool extract_dbl(Buffer *out, string s, double *ptr)
     return true;
 }
 
+//  Returns 0 for key not exist, 1 for success.
+void handle_pexpire(Buffer *out, const vector<string> &cmd)
+{
+
+    uint64_t exp_ms;
+    extract_uint64(out, cmd[2], &exp_ms);
+
+    string _k = cmd[1];
+    LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
+
+    HNode *hnode = hm_lookup(&(g_data.db), &(key.node), &eq);
+    if (!hnode)
+        return out_int(out, 0);
+
+    Entry *entry = container_of(hnode, Entry, node);
+
+    uint64_t curr_time = static_cast<uint64_t>(get_monotonic_ms());
+    uint64_t new_exp_time = curr_time + exp_ms;
+
+    if (entry->idx != -1)
+    {
+        uint64_t prev_exp_time = g_data.heap_arr[entry->idx].val;
+        if (curr_time > prev_exp_time)
+            return out_int(out, 0);
+        g_data.heap_arr[entry->idx].val = new_exp_time;
+        return out_int(out, 1);
+    }
+
+    entry->idx = g_data.heap_arr.size();
+    g_data.heap_arr.push_back({new_exp_time, &entry->idx});
+    heapify_up(g_data.heap_arr.data(), g_data.heap_arr.size());
+    return out_int(out, 1);
+}
+
+// Returns -2 for key not exist, -1 for key exist but no expiration, ms: time-to-live in ms
+void handle_pttl(Buffer *out, string _k)
+{
+    LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
+
+    HNode *hnode = hm_lookup(&(g_data.db), &(key.node), &eq);
+    if (!hnode)
+        return out_int(out, -2);
+
+    Entry *entry = container_of(hnode, Entry, node);
+    if (entry->idx == -1)
+        return out_int(out, -1);
+
+    uint64_t curr_time = static_cast<uint64_t>(get_monotonic_ms());
+    uint64_t exp_time = g_data.heap_arr[entry->idx].val;
+    if (curr_time > exp_time)
+        return out_int(out, -2);
+
+    return out_int(out, exp_time - curr_time);
+}
+
 void handle_get(Buffer *out, string _k)
 {
     LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
@@ -434,6 +560,7 @@ void handle_del(Buffer *out, string _k)
     return out_int(out, 0);
 }
 
+// Returns all keys.
 void handle_keys(Buffer *out)
 {
     size_t sz = hm_size(&(g_data.db));
@@ -441,14 +568,16 @@ void handle_keys(Buffer *out)
     hm_foreach(&(g_data.db), out, &cb_keys);
 }
 
+// Returns total no. of keys.
 void handle_size(Buffer *out)
 {
     size_t sz = hm_size(&(g_data.db));
     out_int(out, (uint64_t)sz);
 }
 
+// To add a new entry in sorted set.
 void handle_zadd(Buffer *out, const vector<string> &cmd)
-{ // zadd zset score name
+{ 
 
     double score;
     if (!extract_dbl(out, cmd[2], &score))
@@ -509,7 +638,8 @@ static ZSet *get_zset(Buffer *out, string zset_name)
     return _addr_;
 }
 
-void handle_zscore(Buffer *out, const vector<string> &cmd) // zscore zset name
+// Returns score of tuple in sorted set.
+void handle_zscore(Buffer *out, const vector<string> &cmd) 
 {
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
@@ -525,8 +655,9 @@ void handle_zscore(Buffer *out, const vector<string> &cmd) // zscore zset name
     return out_dbl(out, score);
 }
 
+// To remove an entry in sorted set.
 void handle_zrem(Buffer *out, const vector<string> &cmd)
-{ // zrem zset name
+{ 
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
         return;
@@ -544,8 +675,9 @@ void handle_zrem(Buffer *out, const vector<string> &cmd)
     return out_dbl(out, score);
 }
 
+// To find rank of via name in sorted set.
 void handle_zrank(Buffer *out, const vector<string> &cmd)
-{ // zrank zset name
+{
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
         return;
@@ -558,8 +690,9 @@ void handle_zrank(Buffer *out, const vector<string> &cmd)
     return out_int(out, rank);
 }
 
+// To find total no. of tuples having score lying in a specific range in sorted set.
 void handle_zcount(Buffer *out, const vector<string> &cmd)
-{ // zcount zset min_v max_v
+{
     ZSet *zset = get_zset(out, cmd[1]);
     if (!zset)
         return;
@@ -574,6 +707,7 @@ void handle_zcount(Buffer *out, const vector<string> &cmd)
     return out_int(out, count);
 }
 
+// To find tuples which are at an offset from the first entry >= (score, name) in sorted set.
 void handle_zquery(Buffer *out, const vector<string> &cmd) // zquery zset score name offset limit
 {
     ZSet *zset = get_zset(out, cmd[1]);
@@ -591,10 +725,10 @@ void handle_zquery(Buffer *out, const vector<string> &cmd) // zquery zset score 
 
     uint32_t offset, limit;
 
-    if (!extract_int(out, cmd[4], &offset))
+    if (!extract_uint32(out, cmd[4], &offset))
         return;
 
-    if (!extract_int(out, cmd[5], &limit))
+    if (!extract_uint32(out, cmd[5], &limit))
         return;
 
     ZNode *curr_node = zset_offset(z_node, offset);
@@ -620,8 +754,9 @@ void handle_zquery(Buffer *out, const vector<string> &cmd) // zquery zset score 
     memcpy(out->arr.data() + addr_offset, (uint32_t *)&sz, 4);
 }
 
+// To find total entries in sorted_set.
 void handle_zcard(Buffer *out, const vector<string> &cmd)
-{ // zscard key
+{
     ZSet *zset = get_zset(out, cmd[1]);
     return zset ? out_int(out, zset->root->cnt) : out_int(out, 0);
 }
@@ -652,51 +787,59 @@ static void handle_req(Buffer *out, const vector<string> &cmd)
     {
         return out_err(out, static_cast<uint8_t>(ERR_UNKNOWN), "invalid command !! \n");
     }
-    if (cmd[0] == "get" && cmd.size() == 2) // get a key
+    if (cmd[0] == "pexpire" && cmd.size() == 3) // PEXPIRE KEY MILLISECONDS
+    {
+        return handle_pexpire(out, cmd);
+    }
+    if (cmd[0] == "pttl" && cmd.size() == 2) // PTTL KEY
+    {
+        return handle_pttl(out, cmd[1]);
+    }
+    if (cmd[0] == "get" && cmd.size() == 2) // GET KEY
     {
         return handle_get(out, cmd[1]);
     }
-    if (cmd[0] == "set" && cmd.size() == 3) // insert a key
+    if (cmd[0] == "set" && cmd.size() == 3) // SET KEY VALUE
     {
         return handle_set(out, cmd[1], cmd[2]);
     }
-    if (cmd[0] == "del" && cmd.size() == 2) // del a key
+    if (cmd[0] == "del" && cmd.size() == 2) // DEL KEY
     {
         return handle_del(out, cmd[1]);
     }
-    if (cmd[0] == "keys" && cmd.size() == 1) // return all keys
+    if (cmd[0] == "keys" && cmd.size() == 1) // KEYS
     {
         return handle_keys(out);
     }
-    if (cmd[0] == "size" && cmd.size() == 1) // total no of keys
+    if (cmd[0] == "size" && cmd.size() == 1) // SIZE
     {
         return handle_size(out);
     }
-    if (cmd[0] == "zadd" && cmd.size() == 4) // add (score, name) tuple in sorted_set
+    if (cmd[0] == "zadd" && cmd.size() == 4) // ZADD KEY SCORE NAME
     {
         return handle_zadd(out, cmd);
     }
-    if (cmd[0] == "zscore" && cmd.size() == 3) // fetch score of (name) in sorted_set
+    if (cmd[0] == "zscore" && cmd.size() == 3) // ZSCORE KEY NAME
     {
         return handle_zscore(out, cmd);
     }
-    if (cmd[0] == "zrem" && cmd.size() == 3) // del (score, name) tuple in sorted_set
+    if (cmd[0] == "zrem" && cmd.size() == 3) // ZREM KEY NAME
     {
         return handle_zrem(out, cmd);
     }
-    if (cmd[0] == "zrank" && cmd.size() == 3) // rank of (score, name) in sorted_set asc_order
+    if (cmd[0] == "zrank" && cmd.size() == 3) // ZRANK KEY NAME
     {
         return handle_zrank(out, cmd);
     }
-    if (cmd[0] == "zcount" && cmd.size() == 4) // total no of tuples whose score lie in [min, max]
+    if (cmd[0] == "zcount" && cmd.size() == 4) // ZCOUNT KEY MIN MAX
     {
         return handle_zcount(out, cmd);
     }
-    if (cmd[0] == "zquery" && cmd.size() == 6) // fetch a fix no of tuples at rank >= (offset + ${rank_of(score, name)})
+    if (cmd[0] == "zquery" && cmd.size() == 6) // ZQUERY KEY SCORE NAME OFFSET LIMIT
     {
         return handle_zquery(out, cmd);
     }
-    if (cmd[0] == "zcard" && cmd.size() == 2) // size of a zset
+    if (cmd[0] == "zcard" && cmd.size() == 2) // ZCARD KEY
     {
         return handle_zcard(out, cmd);
     }
@@ -919,6 +1062,9 @@ int main()
 
         // remove idle connections
         remove_idle();
+
+        // remove expired entries
+        remove_exp_entries();
     }
     return 0;
 }

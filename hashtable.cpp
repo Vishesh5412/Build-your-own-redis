@@ -22,7 +22,7 @@ static void h_insert(HTab *htab, HNode *hnode)
 }
 
 // to detach any HNode, provided from pointing towards the next pointer of its parent
-static HNode *h_detach(HTab *htab, HNode **from) // memory leak handle else_where
+static HNode *h_detach(HTab *htab, HNode **from) 
 {
     HNode *node = *from;
     *from = node->next;

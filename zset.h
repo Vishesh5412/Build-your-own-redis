@@ -3,7 +3,6 @@
 #include "hashtable.h"
 
 #include <string>
-// #include <bits/stdc++.h>
 using namespace std;
 
 
@@ -11,7 +10,6 @@ struct ZSet {
    AVLNode *root = NULL;
    HMap hmap;
 };
-// vector <int> arr;
 struct ZNode {
    AVLNode avl_node;
    HNode h_node;

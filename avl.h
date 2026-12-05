@@ -1,8 +1,12 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-#include <algorithm>
 
+template <typename T>
+static T max_v(T a, T b)
+{
+   return (a > b) ? a : b;
+}
 struct AVLNode
 {
    struct AVLNode *left = NULL;
@@ -14,12 +18,15 @@ struct AVLNode
 
 inline uint32_t avl_height(AVLNode *node)
 {
-   if (node == NULL) return 0;
-   return (1 + std::max(node->left ? (node->left)->h : 0, node->right ? (node->right)->h : 0));
+   if (node == NULL)
+      return 0;
+   return (1 + max_v(node->left ? (node->left)->h : 0, node->right ? (node->right)->h : 0));
 }
 
-inline uint32_t avl_cnt(AVLNode *node) {
-   if (node == NULL) return 0;
+inline uint32_t avl_cnt(AVLNode *node)
+{
+   if (node == NULL)
+      return 0;
    return (1 + (node->left ? (node->left)->cnt : 0) + (node->right ? (node->right)->cnt : 0));
 }
 
