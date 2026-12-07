@@ -29,6 +29,13 @@ const int k_idle_timeout_ms = 5000;
 #define container_of(ptr, T, member) \
     ((T *)((char *)ptr - offsetof(T, member)))
 
+enum
+{
+    T_INIT = 0,
+    T_STR = 1,  // string
+    T_ZSET = 2, // sorted set
+};
+
 struct Buffer
 {
     vector<uint8_t> arr;
@@ -86,16 +93,23 @@ time_t get_monotonic_ms()
     return (obj.tv_sec * 1000 + obj.tv_nsec / 1000 / 1000);
 }
 
-time_t get_next_ms()
+uint32_t get_next_ms()
 {
-    if (DLL_is_empty(&(g_data.head)))
-        return -1;
+    time_t curr_ms = get_monotonic_ms();
+    uint64_t next_ms = UINT64_MAX;
+    if (!DLL_is_empty(&g_data.head))
+    {
 
-    time_t curr_t = get_monotonic_ms();
-    DLL_node *node = g_data.head.next;
-    Conn *conn = container_of(node, Conn, node);
+        DLL_node *node = g_data.head.next;
+        Conn *conn = container_of(node, Conn, node);
 
-    return (conn->last_req_ms + k_idle_timeout_ms - curr_t);
+        next_ms = conn->last_req_ms + k_idle_timeout_ms;
+    }
+    if (g_data.heap_arr.size() > 1)
+    { // atleast one ttl entry is there
+        next_ms = (g_data.heap_arr[1].val < next_ms) ? g_data.heap_arr[1].val : next_ms;
+    }
+    return (next_ms == UINT64_MAX ? -1 : next_ms - curr_ms);
 }
 
 // error code for TAG_ERR
@@ -200,13 +214,6 @@ static void parse_req(const Conn *conn, vector<string> &cmd)
     }
 }
 
-enum
-{
-    T_INIT = 0,
-    T_STR = 1,  // string
-    T_ZSET = 2, // sorted set
-};
-
 // a helper structure for the hashtable lookup ie. no need to create a temporary entry object
 struct LookupKey
 {
@@ -285,6 +292,16 @@ void destroy_conn(Conn *conn)
     fprintf(stderr, "client closed \n");
 }
 
+void del_entry(Entry *entry)
+{
+    if (entry == NULL)
+        return;
+
+    if (entry->type == T_ZSET)
+        zset_clear(&get<ZSet>(entry->val));
+    delete entry;
+}
+
 void remove_idle()
 {
     time_t curr_t = get_monotonic_ms();
@@ -302,27 +319,32 @@ void remove_idle()
 
 void remove_exp_entries()
 {
-    size_t sz = g_data.heap_arr.size();
+    vector<HeapNode> &heap_arr = g_data.heap_arr;
+    size_t sz = heap_arr.size();
 
     uint64_t curr_time = static_cast<uint64_t>(get_monotonic_ms());
-    while (sz > 1)
+
+    // limiting no of iterations
+    const size_t k_max_works = 2000;
+    size_t it = 0;
+    while (sz > 1 && it++ < k_max_works)
     {
-        uint64_t exp_time = g_data.heap_arr[1].val;
+        uint64_t exp_time = heap_arr[1].val;
         if (curr_time > exp_time)
         {
-            HeapNode temp = g_data.heap_arr[1];
-            g_data.heap_arr[1] = g_data.heap_arr.back();
-            g_data.heap_arr.pop_back();
+            HeapNode temp = heap_arr[1];
+            heap_arr[1] = heap_arr.back();
+            heap_arr.pop_back();
 
             sz--;
-            heapify_down(g_data.heap_arr.data(), sz, 1);
+            heapify_down(heap_arr.data(), sz, 1);
 
             Entry *entry = container_of(temp.idx, Entry, idx);
             string _k = entry->key;
 
             LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
             hm_delete(&(g_data.db), &(key.node), &eq);
-            delete entry;
+            del_entry(entry);
 
             continue;
         }
@@ -462,22 +484,22 @@ void handle_pexpire(Buffer *out, const vector<string> &cmd)
     uint64_t curr_time = static_cast<uint64_t>(get_monotonic_ms());
     uint64_t new_exp_time = curr_time + exp_ms;
 
+    vector<HeapNode> &heap_arr = g_data.heap_arr;
     if (entry->idx != -1)
     {
-        uint64_t prev_exp_time = g_data.heap_arr[entry->idx].val;
-        if (curr_time > prev_exp_time)
+        if (curr_time > heap_arr[entry->idx].val)
             return out_int(out, 0);
 
-        g_data.heap_arr[entry->idx].val = new_exp_time;
+        heap_arr[entry->idx].val = new_exp_time;
         return out_int(out, 1);
     }
-    
-    size_t sz = g_data.heap_arr.size();
+
+    size_t sz = heap_arr.size();
     entry->idx = sz;
-    g_data.heap_arr.push_back({new_exp_time, &entry->idx});
-    
+    heap_arr.push_back({new_exp_time, &entry->idx});
+
     sz++;
-    heapify_up(g_data.heap_arr.data(), sz, sz - 1);
+    heapify_up(heap_arr.data(), sz, sz - 1);
     return out_int(out, 1);
 }
 
@@ -560,12 +582,13 @@ void handle_del(Buffer *out, string _k)
         Entry *entry = container_of(to_del, Entry, node);
         if (entry->idx != -1)
         {
-            g_data.heap_arr[entry->idx] = g_data.heap_arr.back();
-            g_data.heap_arr.pop_back();
-            heapify_down(g_data.heap_arr.data(), g_data.heap_arr.size(), entry->idx);
+            vector<HeapNode> &heap_arr = g_data.heap_arr;
+            heap_arr[entry->idx] = heap_arr.back();
+            heap_arr.pop_back();
+            heapify_down(heap_arr.data(), heap_arr.size(), entry->idx);
         }
-
-        delete container_of(to_del, Entry, node);
+         
+        del_entry(entry);
         return out_int(out, 1);
     }
 
@@ -683,7 +706,7 @@ void handle_zrem(Buffer *out, const vector<string> &cmd)
     double score = node->score;
     zset_delete(zset, node);
 
-    delete node;
+    free(node);
     return out_dbl(out, score);
 }
 

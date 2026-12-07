@@ -1,6 +1,6 @@
 #include <assert.h>
 #include <string.h>
-#include  <stdlib.h>
+#include <stdlib.h>
 
 #include "zset.h"
 #include "util.h"
@@ -58,6 +58,21 @@ static void tree_add(ZSet *zset, ZNode *new_node)
     zset->root = avl_fix_add(avl_node);
 }
 
+static void del_tree(ZNode *znode) // dispose every node of tree
+{
+    if (AVLNode *l_child = znode->avl_node.left)
+    {
+        del_tree(container_of(l_child, ZNode, avl_node));
+    }
+
+    if (AVLNode *r_child = znode->avl_node.right)
+    {
+        del_tree(container_of(r_child, ZNode, avl_node));
+    }
+
+    free(znode);
+}
+
 ZNode *floor_or_equal(ZSet *zset, double score, char *name, size_t sz)
 {
     if (zset == NULL)
@@ -96,7 +111,7 @@ ZNode *floor_or_equal(ZSet *zset, double score, char *name, size_t sz)
 }
 
 ZNode *ceil_or_equal(ZSet *zset, double score, char *name, size_t sz)
-{ 
+{
     if (zset == NULL)
         return NULL;
 
@@ -132,7 +147,7 @@ ZNode *ceil_or_equal(ZSet *zset, double score, char *name, size_t sz)
     return ans;
 }
 
-static ZNode *zset_new(const char *str, size_t sz, double score)
+static ZNode *znode_new(const char *str, size_t sz, double score)
 {
     ZNode *znode = (ZNode *)calloc(1, sizeof(ZNode) + sz);
 
@@ -179,7 +194,7 @@ bool zset_insert(ZSet *zset, const char *str, size_t sz, double score)
         return false;
     }
 
-    ZNode *znode = zset_new(str, sz, score);
+    ZNode *znode = znode_new(str, sz, score);
     hm_insert(&zset->hmap, &znode->h_node);
     tree_add(zset, znode);
 
@@ -252,4 +267,13 @@ ZNode *zset_offset(ZNode *znode, uint32_t offset)
 
     ZNode *z_right = container_of(root, ZNode, avl_node);
     return zset_offset(z_right, offset - 1);
+}
+
+void zset_clear(ZSet *zset)
+{
+    if (zset->root == NULL) return;
+
+    del_tree(container_of(zset->root, ZNode, avl_node));
+    zset->root = NULL;
+    hm_clear(&zset->hmap);
 }

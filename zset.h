@@ -19,7 +19,7 @@ struct ZNode {
    char str[0];
 };
 
-ZNode *zset_new(ZSet *zset, const char *str, size_t sz);
+ZNode *znode_new(ZSet *zset, const char *str, size_t sz);
 ZNode *zset_lookup(ZSet *zset, const char *str, size_t sz);
 
 // Find node with greatest score <= input (score, name), name = NULL refers to just find on basis of input (score) only
@@ -36,5 +36,7 @@ int64_t zset_count(ZSet *zset, double min_v, double max_v);
 
 // Offset from a ZNode
 ZNode *zset_offset(ZNode *znode, uint32_t offset); 
+
+void zset_clear(ZSet *zset);
 
 
