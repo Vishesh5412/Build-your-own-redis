@@ -16,6 +16,7 @@
 #include "zset.h"
 #include "dll.h"
 #include "minheap.h"
+#include "thread_pool.h"
 
 #include <iostream>
 #include <time.h>
@@ -74,6 +75,7 @@ static struct
     DLL_node head;
     vector<Conn *> fd2conn;           // map fd to Conn object
     vector<HeapNode> heap_arr = {{}}; // 1 dummy node
+    thread_pool tp;
 } g_data;
 
 struct Entry
@@ -292,13 +294,30 @@ void destroy_conn(Conn *conn)
     fprintf(stderr, "client closed \n");
 }
 
+void thread_del_entry(void *_addr_)
+{
+    Entry *entry = (Entry *)_addr_;
+    zset_clear(&get<ZSet>(entry->val));
+    delete entry;
+}
+
 void del_entry(Entry *entry)
 {
     if (entry == NULL)
         return;
 
     if (entry->type == T_ZSET)
-        zset_clear(&get<ZSet>(entry->val));
+    {
+        ZSet *zset = &get<ZSet>(entry->val);
+        size_t sz = hm_size(&zset->hmap);
+
+        size_t max_sync_size = 1000; // if sz <= max_sync_size no need to invoke another thread
+        if (sz > max_sync_size)
+        {
+            return thread_pool_queue(&g_data.tp, &thread_del_entry, (void *)entry);
+        }
+        zset_clear(zset);
+    }
     delete entry;
 }
 
@@ -572,6 +591,10 @@ void handle_set(Buffer *out, string _k, string _v)
     return out_nil(out);
 }
 
+void thread_del_entry()
+{
+}
+
 void handle_del(Buffer *out, string _k)
 {
     LookupKey key = {{NULL, str_hash((uint8_t *)_k.data(), _k.length())}, _k};
@@ -587,7 +610,7 @@ void handle_del(Buffer *out, string _k)
             heap_arr.pop_back();
             heapify_down(heap_arr.data(), heap_arr.size(), entry->idx);
         }
-         
+
         del_entry(entry);
         return out_int(out, 1);
     }
@@ -1018,7 +1041,8 @@ int main()
     }
 
     DLL_init(&g_data.head);
-    // vector<Conn *> fd2conn;   // map fd to Conn object
+    thread_pool_init(&g_data.tp, 4); // creating 4 threads in thread pool
+
     vector<pollfd> poll_args; // arg to poll()
 
     int cnt = 0;
